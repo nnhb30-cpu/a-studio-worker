@@ -4,7 +4,7 @@ RUN apk add --no-cache ffmpeg
 
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm install --omit=dev
 COPY server.js ./
 
 ENV PORT=8080
