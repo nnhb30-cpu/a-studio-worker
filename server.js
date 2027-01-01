@@ -572,6 +572,18 @@ app.post("/api/render", async (req, res) => {
       throw new HttpError(429, plan === "pro" ? "Daily Pro render limit reached" : "Daily free cloud render limit reached (3). Pro unlocks more.");
     }
 
+    // حماية التخزين المجاني: حذف مقاطع المستخدم القديمة تلقائيًا.
+    try {
+      const retentionDays = plan === "pro" ? 90 : 30;
+      const cutoff = new Date(Date.now() - retentionDays * 86400000).toISOString();
+      const { data: oldClips } = await adminClient.from("clips")
+        .select("id,storage_path").eq("user_id", user.id).lt("created_at", cutoff).limit(50);
+      if (oldClips?.length) {
+        await adminClient.storage.from(CLIPS_BUCKET).remove(oldClips.map((c) => c.storage_path).filter(Boolean));
+        await adminClient.from("clips").delete().in("id", oldClips.map((c) => c.id));
+      }
+    } catch { /* التنظيف لا يوقف التصيير */ }
+
     checkRateLimit(user.id);
     if (activeRenders >= MAX_CONCURRENT_RENDERS) {
       throw new HttpError(429, "Worker is busy; try again shortly");
