@@ -535,6 +535,21 @@ app.post("/api/render", async (req, res) => {
     }
     const panX = Math.max(-100, Math.min(100, panXRaw));
 
+    // حدود المجاني والمدفوع تُفرض في الخادم، لا الواجهة فقط.
+    const { data: profile } = await adminClient
+      .from("profiles").select("plan").eq("user_id", user.id).maybeSingle();
+    const plan = profile?.plan === "pro" ? "pro" : "free";
+    const dailyLimit = plan === "pro" ? 50 : 3;
+    if (plan === "free" && !["720-med", "480-light"].includes(quality)) {
+      throw new HttpError(402, "Free plan cloud rendering is up to 720p. Pro unlocks platform quality 1080p and 4K.");
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const { data: usage } = await adminClient
+      .from("render_usage").select("count").eq("user_id", user.id).eq("day", today).maybeSingle();
+    if ((usage?.count || 0) >= dailyLimit) {
+      throw new HttpError(429, plan === "pro" ? "Daily Pro render limit reached" : "Daily free cloud render limit reached (3). Pro unlocks more.");
+    }
+
     checkRateLimit(user.id);
     if (activeRenders >= MAX_CONCURRENT_RENDERS) {
       throw new HttpError(429, "Worker is busy; try again shortly");
@@ -646,6 +661,11 @@ app.post("/api/render", async (req, res) => {
       }
       throw err;
     }
+
+    await adminClient.from("render_usage").upsert(
+      { user_id: user.id, day: today, count: (usage?.count || 0) + 1 },
+      { onConflict: "user_id,day" }
+    );
 
     const { data: signedOut, error: signedOutErr } = await adminClient.storage
       .from(CLIPS_BUCKET)
