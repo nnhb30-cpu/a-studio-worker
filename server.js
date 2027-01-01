@@ -267,7 +267,7 @@ async function downloadToFile(rawUrl, destPath) {
 
 const activeFfmpeg = new Set();
 
-function runFfmpeg(args) {
+function runFfmpeg(args, onProgress) {
   return new Promise((resolve, reject) => {
     const proc = spawn("ffmpeg", ["-y", "-nostdin", ...args], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -296,7 +296,18 @@ function runFfmpeg(args) {
     proc.stderr.on("data", (chunk) => {
       stderr = (stderr + chunk.toString()).slice(-STDERR_CAP);
     });
-    proc.stdout.resume();
+    let stdoutBuf = "";
+    proc.stdout.on("data", (chunk) => {
+      if (!onProgress) return;
+      stdoutBuf += chunk.toString();
+      let idx;
+      while ((idx = stdoutBuf.indexOf("\n")) >= 0) {
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        const m = line.match(/^out_time_ms=(\d+)$/);
+        if (m) onProgress(Number(m[1]) / 1_000_000);
+      }
+    });
     proc.on("error", () => finish(new Error("FFmpeg could not start")));
     proc.on("close", (code) => {
       if (code === 0) finish();
@@ -472,6 +483,20 @@ function checkRateLimit(userId) {
 app.post("/api/render", async (req, res) => {
   let workDir;
   let slotAcquired = false;
+  const wantsStream = String(req.headers.accept || "").includes("text/event-stream");
+  let streamStarted = false;
+  const sendEvent = (obj) => {
+    if (!wantsStream) return;
+    if (!streamStarted) {
+      streamStarted = true;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+      });
+    }
+    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  };
   try {
     const authHeader = req.headers.authorization || "";
     const token =
@@ -575,7 +600,12 @@ app.post("/api/render", async (req, res) => {
     const inputPath = path.join(workDir, "input.bin");
     const outputPath = path.join(workDir, "output.mp4");
     await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
+    sendEvent({ type: "progress", percent: 5, stage: "downloading" });
     await downloadToFile(inputUrl, inputPath);
+    const srcDuration = await probeDurationSeconds(inputPath);
+    const effDuration = srcDuration
+      ? ((trimEnd > trimStart ? Math.min(trimEnd, srcDuration) - trimStart : srcDuration - trimStart) / speed)
+      : null;
 
     const args = [];
     if (trimStart > 0) args.push("-ss", String(trimStart));
@@ -586,7 +616,7 @@ app.post("/api/render", async (req, res) => {
 
     const vf = buildFilterGraph({ ratio, filterName: filter, panX, rotation, flipped, quality });
     const finalVf = speed !== 1 ? `${vf},setpts=${(1 / speed).toFixed(4)}*PTS` : vf;
-    args.push("-vf", finalVf);
+    args.push("-progress", "pipe:1", "-vf", finalVf);
 
     if (muted) {
       args.push("-an");
@@ -598,10 +628,6 @@ app.post("/api/render", async (req, res) => {
 
     const qp = QUALITY_PRESETS.get(quality);
     // مقطع قصير: ترميز أجود بنفس الوقت تقريبًا؛ طويل: سرعة أولًا.
-    const srcDuration = await probeDurationSeconds(inputPath);
-    const effDuration = srcDuration
-      ? ((trimEnd > trimStart ? Math.min(trimEnd, srcDuration) - trimStart : srcDuration - trimStart) / speed)
-      : null;
     const x264Preset = effDuration !== null && effDuration <= 20 && qp.enhance
       ? "veryfast"
       : (qp.x264Preset || "superfast");
@@ -616,7 +642,14 @@ app.post("/api/render", async (req, res) => {
       "-movflags", "+faststart",
       outputPath
     );
-    await runFfmpeg(args);
+    sendEvent({ type: "progress", percent: 10, stage: "rendering" });
+    await runFfmpeg(args, (outSeconds) => {
+      if (effDuration && effDuration > 0) {
+        const pct = Math.min(95, 10 + Math.round((outSeconds / effDuration) * 85));
+        sendEvent({ type: "progress", percent: pct, stage: "rendering" });
+      }
+    });
+    sendEvent({ type: "progress", percent: 97, stage: "saving" });
 
     const outputStat = await fsp.stat(outputPath);
     if (outputStat.size === 0) throw new Error("FFmpeg produced an empty file");
@@ -677,7 +710,7 @@ app.post("/api/render", async (req, res) => {
       throw new Error("Could not create signed output URL");
     }
 
-    return res.json({
+    const clipPayload = {
       clip: {
         id: clipRow.id,
         storagePath: outStoragePath,
@@ -688,13 +721,22 @@ app.post("/api/render", async (req, res) => {
         sourceLabel: clipRow.source_label,
         timestamp: new Date(clipRow.created_at || Date.now()).getTime(),
       },
-    });
+    };
+    if (wantsStream) {
+      sendEvent({ type: "done", percent: 100, ...clipPayload });
+      return res.end();
+    }
+    return res.json(clipPayload);
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 500;
     const message = err instanceof HttpError ? err.publicMessage : "Render failed";
     console.error(`[${req.requestId}] ${redact(err)}`);
     if (err?.ffmpegStderr) {
       console.error(`[${req.requestId}] ffmpeg: ${redact(err.ffmpegStderr)}`);
+    }
+    if (wantsStream) {
+      sendEvent({ type: "error", error: message, status, requestId: req.requestId });
+      return res.end();
     }
     if (!res.headersSent) {
       return res.status(status).json({ error: message, requestId: req.requestId });
