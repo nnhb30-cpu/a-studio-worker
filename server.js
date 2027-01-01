@@ -335,6 +335,21 @@ function targetSize(ratio, quality) {
   return QUALITY_SIZES.get(quality)[ratio];
 }
 
+function probeDurationSeconds(inputPath) {
+  return new Promise((resolve) => {
+    const proc = spawn("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", inputPath], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    const timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(null); }, 15_000);
+    proc.stdout.on("data", (c) => { out += c.toString(); });
+    proc.on("error", () => { clearTimeout(timer); resolve(null); });
+    proc.on("close", () => {
+      clearTimeout(timer);
+      const d = Number.parseFloat(out.trim());
+      resolve(Number.isFinite(d) && d > 0 ? d : null);
+    });
+  });
+}
+
 function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality }) {
   const filters = [];
 
@@ -353,7 +368,7 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
   // لأن ضغط المنصات يأكل الحواف والتفاصيل أولاً.
   if (QUALITY_PRESETS.get(quality).enhance) {
     filters.push("hqdn3d=1.5:1.5:6:6");
-    if (filterName !== "auto") filters.push("unsharp=5:5:0.5:3:3:0.25");
+    if (!preset) filters.push("eq=contrast=1.06:saturation=1.08:brightness=0.01");
   }
 
   const [targetW, targetH] = targetSize(ratio, quality);
@@ -373,6 +388,11 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
       `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos`,
       `crop=${targetW}:${targetH}`
     );
+  }
+
+  // شحذ CAS وإزالة تدرجات بعد التكبير: حواف أنظف وسماء أنعم.
+  if (QUALITY_PRESETS.get(quality).enhance) {
+    filters.push("cas=0.55", "deband");
   }
 
   filters.push("format=yuv420p");
@@ -556,16 +576,25 @@ app.post("/api/render", async (req, res) => {
     if (muted) {
       args.push("-an");
     } else {
-      const af = speed !== 1 ? `atempo=${speed}` : "anull";
+      const loud = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
+      const af = speed !== 1 ? `atempo=${speed},${loud}` : loud;
       args.push("-af", af, "-c:a", "aac", "-b:a", QUALITY_PRESETS.get(quality).audio, "-ar", "48000");
     }
 
     const qp = QUALITY_PRESETS.get(quality);
+    // مقطع قصير: ترميز أجود بنفس الوقت تقريبًا؛ طويل: سرعة أولًا.
+    const srcDuration = await probeDurationSeconds(inputPath);
+    const effDuration = srcDuration
+      ? ((trimEnd > trimStart ? Math.min(trimEnd, srcDuration) - trimStart : srcDuration - trimStart) / speed)
+      : null;
+    const x264Preset = effDuration !== null && effDuration <= 20 && qp.enhance
+      ? "veryfast"
+      : (qp.x264Preset || "superfast");
     args.push(
       "-threads", String(FFMPEG_THREADS),
       "-c:v", "libx264",
       "-profile:v", "high",
-      "-preset", qp.x264Preset || "superfast",
+      "-preset", x264Preset,
       "-crf", String(qp.crf),
       "-maxrate", qp.maxrate,
       "-bufsize", qp.bufsize,
