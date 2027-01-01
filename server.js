@@ -313,7 +313,29 @@ const FILTER_PRESETS = new Map([
   ["vivid", "eq=contrast=1.1:saturation=1.45:brightness=0.05"],
 ]);
 
-function buildFilterGraph({ ratio, filterName, panX, rotation, flipped }) {
+// جودة المنصات: أبعاد مثالية لتيك توك/سناب/إنستغرام مع ترميز عالي
+// المعدل حتى يصمد المقطع أمام ضغط المنصة عند الرفع.
+const QUALITY_PRESETS = new Map([
+  ["platform", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true }],
+  ["4k-ultra", { crf: 16, maxrate: "35M", bufsize: "70M", audio: "192k", enhance: true }],
+  ["1080-high", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true }],
+  ["720-med", { crf: 20, maxrate: "8M", bufsize: "16M", audio: "128k", enhance: false }],
+  ["480-light", { crf: 22, maxrate: "4M", bufsize: "8M", audio: "96k", enhance: false }],
+]);
+
+const QUALITY_SIZES = new Map([
+  ["platform", { "9/16": [1080, 1920], "1/1": [1080, 1080], "16/9": [1920, 1080], original: [1920, 1920] }],
+  ["1080-high", { "9/16": [1080, 1920], "1/1": [1080, 1080], "16/9": [1920, 1080], original: [1920, 1920] }],
+  ["4k-ultra", { "9/16": [2160, 3840], "1/1": [2160, 2160], "16/9": [3840, 2160], original: [3840, 3840] }],
+  ["720-med", { "9/16": [720, 1280], "1/1": [720, 720], "16/9": [1280, 720], original: [1280, 1280] }],
+  ["480-light", { "9/16": [480, 854], "1/1": [480, 480], "16/9": [854, 480], original: [854, 854] }],
+]);
+
+function targetSize(ratio, quality) {
+  return QUALITY_SIZES.get(quality)[ratio];
+}
+
+function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality }) {
   const filters = [];
 
   if (rotation === 90) filters.push("transpose=1");
@@ -322,19 +344,34 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped }) {
 
   if (flipped) filters.push("hflip");
 
-  if (ratio === "9/16") {
+  const [targetW, targetH] = targetSize(ratio, quality);
+  if (ratio === "original") {
+    // لا تكبير فوق المصدر؛ فقط سقف أبعاد الجودة المختارة.
+    filters.push(
+      `scale='min(${targetW},iw)':'min(${targetH},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos`
+    );
+  } else if (ratio === "9/16") {
     const xExpr = `(iw-ow)/2 + (${panX}/100)*((iw-ow)/2)`;
-    filters.push("scale=-2:1080:flags=lanczos", `crop=608:1080:${xExpr}:0`);
-  } else if (ratio === "1/1") {
-    filters.push("scale=1080:1080:force_original_aspect_ratio=increase:flags=lanczos", "crop=1080:1080");
-  } else if (ratio === "16/9") {
-    filters.push("scale=1920:-2:flags=lanczos", "crop=1920:1080");
+    filters.push(
+      `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos`,
+      `crop=${targetW}:${targetH}:${xExpr}:0`
+    );
   } else {
-    filters.push("scale='min(1920,iw)':'-2':flags=lanczos");
+    filters.push(
+      `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos`,
+      `crop=${targetW}:${targetH}`
+    );
   }
 
   const preset = FILTER_PRESETS.get(filterName);
   if (preset) filters.push(preset);
+
+  // تحسين جودة المنصات: تقليل ضوضاء خفيف ثم شحذ خفيف،
+  // لأن ضغط المنصات يأكل الحواف والتفاصيل أولاً.
+  if (QUALITY_PRESETS.get(quality).enhance) {
+    filters.push("hqdn3d=1.5:1.5:6:6");
+    if (filterName !== "auto") filters.push("unsharp=5:5:0.5:3:3:0.25");
+  }
 
   filters.push("format=yuv420p");
   return filters.join(",");
@@ -448,6 +485,7 @@ app.post("/api/render", async (req, res) => {
     const rotation = parseNumber(req.body.rotation, "rotation", 0);
     const ratio = req.body.ratio === undefined ? "original" : req.body.ratio;
     const filter = req.body.filter === undefined ? "none" : req.body.filter;
+    const quality = req.body.quality === undefined ? "platform" : req.body.quality;
     const filename =
       req.body.filename === undefined ? "a-studio-export.mp4" : req.body.filename;
 
@@ -466,6 +504,9 @@ app.post("/api/render", async (req, res) => {
     }
     if (filter !== "none" && !FILTER_PRESETS.has(filter)) {
       throw new HttpError(400, "Invalid filter");
+    }
+    if (!QUALITY_PRESETS.has(quality)) {
+      throw new HttpError(400, "Invalid quality");
     }
     if (typeof filename !== "string" || filename.length > 200) {
       throw new HttpError(400, "Invalid filename");
@@ -506,7 +547,7 @@ app.post("/api/render", async (req, res) => {
     // network or arbitrary local files through FFmpeg protocols.
     args.push("-protocol_whitelist", "file", "-i", inputPath);
 
-    const vf = buildFilterGraph({ ratio, filterName: filter, panX, rotation, flipped });
+    const vf = buildFilterGraph({ ratio, filterName: filter, panX, rotation, flipped, quality });
     const finalVf = speed !== 1 ? `${vf},setpts=${(1 / speed).toFixed(4)}*PTS` : vf;
     args.push("-vf", finalVf);
 
@@ -514,14 +555,18 @@ app.post("/api/render", async (req, res) => {
       args.push("-an");
     } else {
       const af = speed !== 1 ? `atempo=${speed}` : "anull";
-      args.push("-af", af, "-c:a", "aac", "-b:a", "160k");
+      args.push("-af", af, "-c:a", "aac", "-b:a", QUALITY_PRESETS.get(quality).audio, "-ar", "48000");
     }
 
+    const qp = QUALITY_PRESETS.get(quality);
     args.push(
       "-threads", String(FFMPEG_THREADS),
       "-c:v", "libx264",
-      "-preset", "veryfast",
-      "-crf", "20",
+      "-profile:v", "high",
+      "-preset", "medium",
+      "-crf", String(qp.crf),
+      "-maxrate", qp.maxrate,
+      "-bufsize", qp.bufsize,
       "-movflags", "+faststart",
       outputPath
     );
