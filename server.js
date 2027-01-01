@@ -380,6 +380,8 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
   if (QUALITY_PRESETS.get(quality).enhance) {
     filters.push("hqdn3d=1.5:1.5:6:6");
     if (!preset) filters.push("eq=contrast=1.06:saturation=1.08:brightness=0.01");
+    // CAS وdeband على دقة المصدر: نفس الأثر تقريبًا وذاكرة أقل بكثير.
+    filters.push("cas=0.45", "deband");
   }
 
   const [targetW, targetH] = targetSize(ratio, quality);
@@ -399,11 +401,6 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
       `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos`,
       `crop=${targetW}:${targetH}`
     );
-  }
-
-  // شحذ CAS وإزالة تدرجات بعد التكبير: حواف أنظف وسماء أنعم.
-  if (QUALITY_PRESETS.get(quality).enhance) {
-    filters.push("cas=0.55", "deband");
   }
 
   filters.push("format=yuv420p");
@@ -628,9 +625,7 @@ app.post("/api/render", async (req, res) => {
 
     const qp = QUALITY_PRESETS.get(quality);
     // مقطع قصير: ترميز أجود بنفس الوقت تقريبًا؛ طويل: سرعة أولًا.
-    const x264Preset = effDuration !== null && effDuration <= 20 && qp.enhance
-      ? "veryfast"
-      : (qp.x264Preset || "superfast");
+    const x264Preset = qp.x264Preset || "superfast";
     args.push(
       "-threads", String(FFMPEG_THREADS),
       "-c:v", "libx264",
