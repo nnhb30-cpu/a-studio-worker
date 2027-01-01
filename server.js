@@ -42,7 +42,7 @@ const ALLOWED_ORIGINS = new Set(
 const MAX_INPUT_BYTES = envInt("MAX_INPUT_MB", 35, 1, 1024) * 1024 * 1024;
 const MAX_OUTPUT_BYTES = envInt("MAX_OUTPUT_MB", 100, 1, 2048) * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = envInt("DOWNLOAD_TIMEOUT_MS", 60_000, 1_000, 600_000);
-const FFMPEG_TIMEOUT_MS = envInt("FFMPEG_TIMEOUT_MS", 300_000, 1_000, 3_600_000);
+const FFMPEG_TIMEOUT_MS = envInt("FFMPEG_TIMEOUT_MS", 480_000, 1_000, 3_600_000);
 const FFMPEG_THREADS = envInt("FFMPEG_THREADS", 2, 1, 32);
 const MAX_CONCURRENT_RENDERS = envInt("MAX_CONCURRENT_RENDERS", 2, 1, 32);
 const RATE_LIMIT_MAX = envInt("RATE_LIMIT_MAX", 10, 1, 10_000);
@@ -316,9 +316,9 @@ const FILTER_PRESETS = new Map([
 // جودة المنصات: أبعاد مثالية لتيك توك/سناب/إنستغرام مع ترميز عالي
 // المعدل حتى يصمد المقطع أمام ضغط المنصة عند الرفع.
 const QUALITY_PRESETS = new Map([
-  ["platform", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true }],
-  ["4k-ultra", { crf: 16, maxrate: "35M", bufsize: "70M", audio: "192k", enhance: true }],
-  ["1080-high", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true }],
+  ["platform", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true, x264Preset: "superfast" }],
+  ["4k-ultra", { crf: 16, maxrate: "35M", bufsize: "70M", audio: "192k", enhance: true, x264Preset: "veryfast" }],
+  ["1080-high", { crf: 18, maxrate: "16M", bufsize: "32M", audio: "192k", enhance: true, x264Preset: "superfast" }],
   ["720-med", { crf: 20, maxrate: "8M", bufsize: "16M", audio: "128k", enhance: false }],
   ["480-light", { crf: 22, maxrate: "4M", bufsize: "8M", audio: "96k", enhance: false }],
 ]);
@@ -344,6 +344,18 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
 
   if (flipped) filters.push("hflip");
 
+  // الفلتر والتحسين على دقة المصدر قبل التكبير: أسرع بكثير على
+  // معالج Render المجاني، والنتيجة البصرية نفسها تقريبًا.
+  const preset = FILTER_PRESETS.get(filterName);
+  if (preset) filters.push(preset);
+
+  // تحسين جودة المنصات: تقليل ضوضاء خفيف ثم شحذ خفيف،
+  // لأن ضغط المنصات يأكل الحواف والتفاصيل أولاً.
+  if (QUALITY_PRESETS.get(quality).enhance) {
+    filters.push("hqdn3d=1.5:1.5:6:6");
+    if (filterName !== "auto") filters.push("unsharp=5:5:0.5:3:3:0.25");
+  }
+
   const [targetW, targetH] = targetSize(ratio, quality);
   if (ratio === "original") {
     // لا تكبير فوق المصدر؛ فقط سقف أبعاد الجودة المختارة.
@@ -361,16 +373,6 @@ function buildFilterGraph({ ratio, filterName, panX, rotation, flipped, quality 
       `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos`,
       `crop=${targetW}:${targetH}`
     );
-  }
-
-  const preset = FILTER_PRESETS.get(filterName);
-  if (preset) filters.push(preset);
-
-  // تحسين جودة المنصات: تقليل ضوضاء خفيف ثم شحذ خفيف،
-  // لأن ضغط المنصات يأكل الحواف والتفاصيل أولاً.
-  if (QUALITY_PRESETS.get(quality).enhance) {
-    filters.push("hqdn3d=1.5:1.5:6:6");
-    if (filterName !== "auto") filters.push("unsharp=5:5:0.5:3:3:0.25");
   }
 
   filters.push("format=yuv420p");
@@ -563,7 +565,7 @@ app.post("/api/render", async (req, res) => {
       "-threads", String(FFMPEG_THREADS),
       "-c:v", "libx264",
       "-profile:v", "high",
-      "-preset", "medium",
+      "-preset", qp.x264Preset || "superfast",
       "-crf", String(qp.crf),
       "-maxrate", qp.maxrate,
       "-bufsize", qp.bufsize,
